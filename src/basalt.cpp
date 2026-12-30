@@ -1,5 +1,6 @@
 #include "vulkan_include.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <map>
 #include <vector>
@@ -490,10 +491,6 @@ namespace vkBasalt
                 pConfig.get())));
         }
 
-        VkImageView depthImageView = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthImageViews[0] : VK_NULL_HANDLE;
-        VkImage     depthImage     = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthImages[0] : VK_NULL_HANDLE;
-        VkFormat    depthFormat    = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthFormats[0] : VK_FORMAT_UNDEFINED;
-
         Logger::debug("effect string count: " + std::to_string(effectStrings.size()));
         Logger::debug("effect count: " + std::to_string(pLogicalSwapchain->effects.size()));
 
@@ -501,8 +498,9 @@ namespace vkBasalt
         Logger::debug("allocated ComandBuffers " + std::to_string(pLogicalSwapchain->commandBuffersEffect.size()) + " for swapchain "
                       + convertToString(swapchain));
 
+        const auto depth = pLogicalDevice->activeDepthImage();
         writeCommandBuffers(
-            pLogicalDevice, pLogicalSwapchain->effects, depthImage, depthImageView, depthFormat, pLogicalSwapchain->commandBuffersEffect);
+            pLogicalDevice, pLogicalSwapchain->effects, depth.image, depth.view, depth.format, pLogicalSwapchain->commandBuffersEffect);
         Logger::debug("wrote CommandBuffers");
 
         pLogicalSwapchain->semaphores = createSemaphores(pLogicalDevice, pLogicalSwapchain->imageCount);
@@ -644,8 +642,8 @@ namespace vkBasalt
             VkImageCreateInfo modifiedCreateInfo = *pCreateInfo;
             modifiedCreateInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
             VkResult result = pLogicalDevice->vkd.CreateImage(device, &modifiedCreateInfo, pAllocator, pImage);
-            pLogicalDevice->depthImages.push_back(*pImage);
-            pLogicalDevice->depthFormats.push_back(pCreateInfo->format);
+            if (result == VK_SUCCESS)
+                pLogicalDevice->pendingDepthImages.emplace(*pImage, pCreateInfo->format);
 
             return result;
         }
@@ -655,53 +653,42 @@ namespace vkBasalt
         }
     }
 
+    static void updateDepthImage(LogicalDevice* pLogicalDevice)
+    {
+        const auto depth = pLogicalDevice->activeDepthImage();
+        for (auto& it : swapchainMap)
+        {
+            LogicalSwapchain* pLogicalSwapchain = it.second.get();
+            if (pLogicalSwapchain->pLogicalDevice != pLogicalDevice || pLogicalSwapchain->commandBuffersEffect.empty())
+                continue;
+
+            auto& buffers = pLogicalSwapchain->commandBuffersEffect;
+            pLogicalDevice->vkd.FreeCommandBuffers(pLogicalDevice->device, pLogicalDevice->commandPool, buffers.size(), buffers.data());
+            buffers = allocateCommandBuffer(pLogicalDevice, pLogicalSwapchain->imageCount);
+            writeCommandBuffers(pLogicalDevice, pLogicalSwapchain->effects, depth.image, depth.view, depth.format, buffers);
+        }
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL vkBasalt_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset)
     {
         scoped_lock l(globalLock);
 
         LogicalDevice* pLogicalDevice = deviceMap[GetKey(device)].get();
 
-        VkResult result = pLogicalDevice->vkd.BindImageMemory(device, image, memory, memoryOffset);
-        // TODO what if the application creates more than one image before binding memory?
-        if (pLogicalDevice->depthImages.size() && image == pLogicalDevice->depthImages.back())
+        VkResult result  = pLogicalDevice->vkd.BindImageMemory(device, image, memory, memoryOffset);
+        auto&    pending = pLogicalDevice->pendingDepthImages;
+        auto     it      = pending.find(image);
+        if (result != VK_SUCCESS || it == pending.end())
+            return result;
+
+        const VkFormat format = it->second;
+        pending.erase(it);
+        VkImageView view = createImageViews(pLogicalDevice, format, {image}, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT)[0];
+        if (view != VK_NULL_HANDLE)
         {
-            Logger::debug("before creating depth image view");
-            VkImageView depthImageView = createImageViews(pLogicalDevice,
-                                                          pLogicalDevice->depthFormats[pLogicalDevice->depthImages.size() - 1],
-                                                          {image},
-                                                          VK_IMAGE_VIEW_TYPE_2D,
-                                                          VK_IMAGE_ASPECT_DEPTH_BIT)[0];
-
-            VkFormat depthFormat = pLogicalDevice->depthFormats[pLogicalDevice->depthImages.size() - 1];
-
-            Logger::debug("created depth image view");
-            pLogicalDevice->depthImageViews.push_back(depthImageView);
-            if (pLogicalDevice->depthImageViews.size() > 1)
-            {
-                return result;
-            }
-
-            for (auto& it : swapchainMap)
-            {
-                LogicalSwapchain* pLogicalSwapchain = it.second.get();
-                if (pLogicalSwapchain->pLogicalDevice == pLogicalDevice)
-                {
-                    if (pLogicalSwapchain->commandBuffersEffect.size())
-                    {
-                        pLogicalDevice->vkd.FreeCommandBuffers(pLogicalDevice->device,
-                                                               pLogicalDevice->commandPool,
-                                                               pLogicalSwapchain->commandBuffersEffect.size(),
-                                                               pLogicalSwapchain->commandBuffersEffect.data());
-                        pLogicalSwapchain->commandBuffersEffect.clear();
-                        pLogicalSwapchain->commandBuffersEffect = allocateCommandBuffer(pLogicalDevice, pLogicalSwapchain->imageCount);
-                        Logger::debug("allocated CommandBuffers for swapchain " + convertToString(it.first));
-
-                        writeCommandBuffers(
-                            pLogicalDevice, pLogicalSwapchain->effects, image, depthImageView, depthFormat, pLogicalSwapchain->commandBuffersEffect);
-                        Logger::debug("wrote CommandBuffers");
-                    }
-                }
-            }
+            pLogicalDevice->depthImages.push_back({image, view, format});
+            if (pLogicalDevice->depthImages.size() == 1)
+                updateDepthImage(pLogicalDevice);
         }
         return result;
     }
@@ -714,49 +701,16 @@ namespace vkBasalt
         scoped_lock l(globalLock);
 
         LogicalDevice* pLogicalDevice = deviceMap[GetKey(device)].get();
-
-        for (uint32_t i = 0; i < pLogicalDevice->depthImages.size(); i++)
+        pLogicalDevice->pendingDepthImages.erase(image);
+        auto& images = pLogicalDevice->depthImages;
+        auto  it     = std::find_if(images.begin(), images.end(), [image](const DepthImage& depth) { return depth.image == image; });
+        if (it != images.end())
         {
-            if (pLogicalDevice->depthImages[i] == image)
-            {
-                pLogicalDevice->depthImages.erase(pLogicalDevice->depthImages.begin() + i);
-                // TODO what if a image gets destroyed before binding memory?
-                if (pLogicalDevice->depthImageViews.size() - 1 >= i)
-                {
-                    pLogicalDevice->vkd.DestroyImageView(pLogicalDevice->device, pLogicalDevice->depthImageViews[i], nullptr);
-                    pLogicalDevice->depthImageViews.erase(pLogicalDevice->depthImageViews.begin() + i);
-                }
-                pLogicalDevice->depthFormats.erase(pLogicalDevice->depthFormats.begin() + i);
-
-                VkImageView depthImageView = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthImageViews[0] : VK_NULL_HANDLE;
-                VkImage     depthImage     = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthImages[0] : VK_NULL_HANDLE;
-                VkFormat    depthFormat    = pLogicalDevice->depthImageViews.size() ? pLogicalDevice->depthFormats[0] : VK_FORMAT_UNDEFINED;
-                for (auto& it : swapchainMap)
-                {
-                    LogicalSwapchain* pLogicalSwapchain = it.second.get();
-                    if (pLogicalSwapchain->pLogicalDevice == pLogicalDevice)
-                    {
-                        if (pLogicalSwapchain->commandBuffersEffect.size())
-                        {
-                            pLogicalDevice->vkd.FreeCommandBuffers(pLogicalDevice->device,
-                                                                   pLogicalDevice->commandPool,
-                                                                   pLogicalSwapchain->commandBuffersEffect.size(),
-                                                                   pLogicalSwapchain->commandBuffersEffect.data());
-                            pLogicalSwapchain->commandBuffersEffect.clear();
-                            pLogicalSwapchain->commandBuffersEffect = allocateCommandBuffer(pLogicalDevice, pLogicalSwapchain->imageCount);
-                            Logger::debug("allocated CommandBuffers for swapchain " + convertToString(it.first));
-
-                            writeCommandBuffers(pLogicalDevice,
-                                                pLogicalSwapchain->effects,
-                                                depthImage,
-                                                depthImageView,
-                                                depthFormat,
-                                                pLogicalSwapchain->commandBuffersEffect);
-                            Logger::debug("wrote CommandBuffers");
-                        }
-                    }
-                }
-            }
+            const bool active = it == images.begin();
+            pLogicalDevice->vkd.DestroyImageView(device, it->view, nullptr);
+            images.erase(it);
+            if (active)
+                updateDepthImage(pLogicalDevice);
         }
 
         pLogicalDevice->vkd.DestroyImage(pLogicalDevice->device, image, pAllocator);
